@@ -367,7 +367,7 @@ def gen_upcase(internal=0):
     tab = []
     # Dumps the Windows ANSI Code Page (locally variable)
     # In Western Europe, typically CP850 (DOS) and CP1252 (Windows)
-    pref_enc = locale.getpreferredencoding()
+    pref_enc = locale.getpreferredencoding().upper()
     if pref_enc == 'UTF-8': # Linux hack
         pref_enc = 'cp850'
     d_tab = importlib.import_module('encodings.'+pref_enc).decoding_table
