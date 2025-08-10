@@ -188,6 +188,9 @@ class disk(object):
             self._file = open(name, mode, buffering)
             if os.name == 'nt': 
                 self.size = os.stat(name).st_size
+            elif platform.mac_ver() != ('', ('', '', '')) and platform.machine() == 'arm64':
+                # macOS Apple Silicon (hotfix)
+                self.size = os.stat(name).st_size
             else:
                 self.size = get_size(name)
         atexit.register(self.cache_flush)

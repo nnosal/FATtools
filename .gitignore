@@ -26,3 +26,15 @@ BUGS.TXT
 # PyPI related
 FATtools.egg-info/
 dist/
+
+# =========================
+# Basics
+# =========================
+build/
+__pycache__
+*.[iI][mM][gG]
+*.[vV][hH][dD]
+*.[vV][hH][dD][xX]
+*.[vV][dD][iI]
+*.[vV][mM][dD][kK]
+*.[lL][oO][gG]
