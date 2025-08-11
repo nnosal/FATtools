@@ -617,13 +617,31 @@ def exfat_mkfs(stream, size, sector=512, params={}):
     # Finally we can fix the root cluster!
     boot.dwRootCluster = upcase.dwStartCluster + (upcase.u64DataLength+boot.cluster-1)//boot.cluster
 
+    # Marquer clusters 0 et 1 comme réservés dans la FAT et le bitmap
+    fat[0] = 0xFFFFFFFF
+    fat[1] = 0xFFFFFFFF
+    bmp.set(0)
+    bmp.set(1)
+
+    # Indiquer que le volume est clean dans le boot sector
+    boot.wFlags = 0x0002
     # Write the VBR area (first 12 sectors) and its backup
     stream.seek(0)
-    # Write boot & VBR sectors
-    stream.write(boot.pack())
-    # Since we haven't large boot code, all these are empty
+    # Utilise la nouvelle fonction pour écrire le boot sector principal
+    write_exfat_boot_sector(
+        stream,
+        sector_size=sector,
+        sectors_per_cluster=fsinfo['cluster_size'] // sector,
+        total_sectors=sectors,
+        fat_offset=boot.dwFATOffset,
+        fat_length=boot.dwFATLength,
+        cluster_heap_offset=boot.dwDataRegionOffset,
+        cluster_count=boot.dwDataRegionLength,
+        volume_serial=boot.dwVolumeSerial
+    )
+    # Sectors 1-10: vides ou à compléter selon la spec
     empty = bytearray(sector); empty[-2] = 0x55; empty[-1] = 0xAA
-    for i in range(8):
+    for i in range(1, 11):
         stream.write(empty)
     # OEM parameter sector must be totally blank if unused (=no 0xAA55 signature)
     stream.write(bytearray(sector))
@@ -686,4 +704,11 @@ def exfat_mkfs(stream, size, sector=512, params={}):
     free_clusters = boot.dwDataRegionLength - (bitmap.u64DataLength+boot.cluster-1)//boot.cluster - (upcase.u64DataLength+boot.cluster-1)//boot.cluster - 1
     if verbose: print("Successfully applied exFAT to a %.02f %s volume.\n%d clusters of %.1f KB.\n%.02f %s free in %d clusters." % (fsinfo['required_size']/(1<<k), sizes[k], fsinfo['clusters'], fsinfo['cluster_size']/1024, free_clusters*boot.cluster/(1<<k), sizes[k], free_clusters))
     if verbose: print("\nFAT Region @0x%X, Data Region @0x%X, Root (cluster #%d) @0x%X" % (boot.fatoffs, boot.cl2offset(2), boot.dwRootCluster, boot.cl2offset(boot.dwRootCluster)))
+    for cl in range(boot.dwRootCluster+1, boot.dwDataRegionLength+2):
+        bmp.clear(cl)
+
+    # S’assurer que la FAT marque bien les clusters alloués comme EOF
+    fat[bitmap.dwStartCluster] = 0xFFFFFFFF
+    fat[upcase.dwStartCluster] = 0xFFFFFFFF
+    fat[boot.dwRootCluster] = 0xFFFFFFFF
     return 0

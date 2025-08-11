@@ -38,3 +38,5 @@ __pycache__
 *.[vV][dD][iI]
 *.[vV][mM][dD][kK]
 *.[lL][oO][gG]
+*.bak
+*.hex

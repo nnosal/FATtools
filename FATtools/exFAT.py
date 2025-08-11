@@ -733,7 +733,7 @@ class exFATDirentry(Direntry):
     def GetNameHash(name):
         "Computate the Stream Extension file name hash (UTF-16 LE encoded)"
         hash = 0
-        # 'à' == 'à'.upper() BUT u'à' != u'à'.upper()
+        # 'ï¿½' == 'ï¿½'.upper() BUT u'ï¿½' != u'ï¿½'.upper()
         # NOTE: UpCase table SHOULD be used to determine upper cased chars
         # valid in a volume. Windows 10 leaves Unicode surrogate pairs untouched,
         # thus allowing to represent more than 64K chars. Windows 10 Explorer
@@ -1209,8 +1209,8 @@ class Dirtable(object):
             if e.IsContig():
                 # Free Bitmap directly
                 
-                if DEBUG&8: log("Erasing contig run of %d clusters from %Xh", (e.u64DataLength+self.boot.cluster-1)//self.boot.cluster, start)
-                self.boot.bitmap.free1(start, (e.u64DataLength+self.boot.cluster-1)//self.boot.cluster)
+                if DEBUG&8: log("Erasing contig run of %d clusters from %Xh", (e.u64DataLength+self.File.boot.cluster-1)//self.File.boot.cluster, start)
+                self.boot.bitmap.free1(start, (e.u64DataLength+self.File.boot.cluster-1)//self.File.boot.cluster)
             else:
                 # Free Bitmap following the FAT
                 if DEBUG&8: log("Fragmented contents, freeing FAT chain from %Xh", start)
@@ -1434,3 +1434,21 @@ def fat_copy_clusters(boot, fat, start):
         s = src.read(boot.cluster)
         dst.write(s)
     return target
+
+def write_exfat_boot_sector(fp, sector_size, sectors_per_cluster, total_sectors, fat_offset, fat_length, cluster_heap_offset, cluster_count, volume_serial):
+    boot = bytearray(sector_size)
+    boot[0:3] = b'\xeb\x76\x90'  # JMP instruction
+    boot[3:11] = b'EXFAT   '     # OEM Name
+    # BPB fields (exFAT spec)
+    boot[11:13] = sector_size.to_bytes(2, 'little')  # Bytes per sector shift
+    boot[13] = sectors_per_cluster                   # Sectors per cluster shift
+    boot[64:72] = total_sectors.to_bytes(8, 'little')
+    boot[72:76] = fat_offset.to_bytes(4, 'little')
+    boot[76:80] = fat_length.to_bytes(4, 'little')
+    boot[80:84] = cluster_heap_offset.to_bytes(4, 'little')
+    boot[84:88] = cluster_count.to_bytes(4, 'little')
+    boot[100:104] = volume_serial.to_bytes(4, 'little')
+    # ... complÃ©ter avec les autres champs obligatoires selon la spec ...
+    boot[510:512] = b'\x55\xAA'
+    fp.seek(0)
+    fp.write(boot)
