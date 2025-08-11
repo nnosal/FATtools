@@ -496,8 +496,8 @@ def exfat_mkfs(stream, size, sector=512, params={}):
     reserved_size = params.get('reserved_size', 128)
     reserved_size *= sector
     if reserved_size < 24*sector: reserved_size = 24*sector
-    fat_copies = params.get('fat_copies', 1) # default: best setting
-    dataregion_padding = params.get('dataregion_padding', 0) # additional space between FAT region and Data region
+    fat_copies = params.get('fat_copies', 1)
+    dataregion_padding = params.get('dataregion_padding', 0)
 
     allowed = {} # {cluster_size : fsinfo}
 
@@ -543,27 +543,24 @@ def exfat_mkfs(stream, size, sector=512, params={}):
         fsinfo = allowed[calc_cluster(size)]
 
     boot = boot_exfat()
-    boot.chJumpInstruction = b'\xEB\x76\x90' # JMP opcode is mandatory, or CHKDSK won't recognize filesystem!
-    boot._buf[0x78:0x78+len(nodos_asm_78h)] = nodos_asm_78h # insert assembled boot code
+    boot.chJumpInstruction = b'\xEB\x76\x90'
+    boot._buf[0x78:0x78+len(nodos_asm_78h)] = nodos_asm_78h
     boot.chOemID = b'%-8s' % b'EXFAT'
     if type(stream) == disk.partition:
         boot.u64PartOffset = stream.offset
     else:
         boot.u64PartOffset = 0x800
     boot.u64VolumeLength = sectors
-    # We can put FAT far away from reserved area, if we want...
     boot.dwFATOffset = reserved_size//sector
     boot.dwFATLength = fsinfo['fat_size']//sector
-    # Again, we can put clusters heap far away from usual
     boot.dwDataRegionOffset = boot.dwFATOffset + boot.dwFATLength + dataregion_padding
     boot.dwDataRegionLength = fsinfo['clusters']
-    # We'll calculate this after writing Bitmap and Up-Case
-    boot.dwRootCluster = 0
+    boot.dwRootCluster = 0 # Sera finalisé plus tard
     boot.dwVolumeSerial = exFATDirentry.GetDosDateTimeEx()[0]
     boot.wFSRevision = 0x100
-    boot.wFlags = 0
-    boot.uchBytesPerSector = int(math.log(sector)/math.log(2))
-    boot.uchSectorsPerCluster = int(math.log(fsinfo['cluster_size']//sector) / math.log(2))
+    boot.wFlags = 0 # Sera mis à 'clean' plus tard
+    boot.uchBytesPerSector = int(math.log(sector, 2))
+    boot.uchSectorsPerCluster = int(math.log(fsinfo['cluster_size']//sector, 2))
     boot.uchFATCopies = fat_copies
     boot.uchDriveSelect = 0x80
     boot.wBootSignature = 0xAA55
@@ -576,12 +573,12 @@ def exfat_mkfs(stream, size, sector=512, params={}):
     stream.seek(boot.fatoffs)
     to_blank = fat_copies * fsinfo['fat_size']
     blank = bytearray(2<<20)
-    while to_blank: # 6x faster than sectored technique on large FAT!
+    while to_blank:
         n = min(2<<20, to_blank)
         stream.write(blank[:n])
         to_blank -= n
 
-    # Initialize the FAT
+    # Initialize the FAT headers (clusters 0 and 1)
     clus_0_2 = b'\xF8\xFF\xFF\xFF\xFF\xFF\xFF\xFF'
     stream.seek(boot.fatoffs)
     stream.write(clus_0_2)
@@ -589,7 +586,7 @@ def exfat_mkfs(stream, size, sector=512, params={}):
     # Make a Bitmap slot
     b = bytearray(32); b[0] = 0x81
     bitmap = exFATDirentry(b, 0)
-    bitmap.dwStartCluster = 2 # default, but not mandatory
+    bitmap.dwStartCluster = 2
     bitmap.u64DataLength = (boot.dwDataRegionLength+7)//8
     if DEBUG&1: log("Inited Bitmap table of %d bytes @%Xh", bitmap.u64DataLength, 2)
 
@@ -598,103 +595,87 @@ def exfat_mkfs(stream, size, sector=512, params={}):
     for i in range((bitmap.u64DataLength+boot.cluster-1)//boot.cluster):
         stream.write(bytearray(boot.cluster))
 
-    # Make the Up-Case table and its file slot (following the Bitmap)
-    start = bitmap.dwStartCluster + (bitmap.u64DataLength+boot.cluster-1)//boot.cluster
-
-    # Write the compressed Up-Case table
-    stream.seek(boot.cl2offset(start))
+    # Make the Up-Case table and its file slot
+    start_upcase = bitmap.dwStartCluster + (bitmap.u64DataLength+boot.cluster-1)//boot.cluster
+    stream.seek(boot.cl2offset(start_upcase))
     table = gen_upcase_compressed()
     stream.write(table)
 
-    # Make the Up-Case table slot
     b = bytearray(32); b[0] = 0x82
     upcase = exFATDirentry(b, 0)
     upcase.dwChecksum = boot.GetChecksum(table, True)
-    upcase.dwStartCluster = start
+    upcase.dwStartCluster = start_upcase
     upcase.u64DataLength = len(table)
-    if DEBUG&1: log("Inited UpCase table of %d bytes @%Xh", len(table), start)
+    if DEBUG&1: log("Inited UpCase table of %d bytes @%Xh", len(table), start_upcase)
 
-    # Finally we can fix the root cluster!
+    # Finally, we can fix the root cluster location and set it in the boot sector
     boot.dwRootCluster = upcase.dwStartCluster + (upcase.u64DataLength+boot.cluster-1)//boot.cluster
 
-    # Marquer clusters 0 et 1 comme réservés dans la FAT et le bitmap
+    # Initialiser les objets FAT et Bitmap en mémoire AVANT de les utiliser
+    boot.stream = stream
+    fat = FAT(stream, boot.fatoffs, boot.clusters(), bitsize=32, exfat=True)
+    bmp = Bitmap(boot, fat, bitmap.dwStartCluster)
+    boot.bitmap = bmp
+
+    # Maintenant, marquer les clusters réservés et alloués
     fat[0] = 0xFFFFFFFF
     fat[1] = 0xFFFFFFFF
     bmp.set(0)
     bmp.set(1)
 
-    # Indiquer que le volume est clean dans le boot sector
-    boot.wFlags = 0x0002
-    # Write the VBR area (first 12 sectors) and its backup
-    stream.seek(0)
-    # Utilise la nouvelle fonction pour écrire le boot sector principal
-    write_exfat_boot_sector(
-        stream,
-        sector_size=sector,
-        sectors_per_cluster=fsinfo['cluster_size'] // sector,
-        total_sectors=sectors,
-        fat_offset=boot.dwFATOffset,
-        fat_length=boot.dwFATLength,
-        cluster_heap_offset=boot.dwDataRegionOffset,
-        cluster_count=boot.dwDataRegionLength,
-        volume_serial=boot.dwVolumeSerial
-    )
-    # Sectors 1-10: vides ou à compléter selon la spec
-    empty = bytearray(sector); empty[-2] = 0x55; empty[-1] = 0xAA
-    for i in range(1, 11):
-        stream.write(empty)
-    # OEM parameter sector must be totally blank if unused (=no 0xAA55 signature)
-    stream.write(bytearray(sector))
-    # This sector is reserved, can have any content
-    stream.write(bytearray(sector))
-
-    # Read the first 11 sectors and get their 32-bit checksum
-    stream.seek(0)
-    vbr = stream.read(sector*11)
-    checksum = struct.pack('<I', boot.GetChecksum(vbr))
-
-    # Fill the checksum sector
-    checksum = sector//4 * checksum
-
-    # Write it, then the backup of the 12 sectors
-    stream.write(checksum)
-    stream.write(vbr)
-    stream.write(checksum)
-
-    # Blank the root directory cluster
-    stream.seek(boot.root())
-    stream.write(bytearray(boot.cluster))
-
-    # Initialize root Dirtable
-    boot.stream = stream
-    fat = FAT(stream, boot.fatoffs, boot.clusters(), bitsize=32, exfat=True)
-
-    if DEBUG&1: log("Root Cluster @%Xh", boot.dwRootCluster)
-
-    # Mark the FAT chain for Bitmap, Up-Case and Root
+    # Marquer les chaînes de clusters pour les métadonnées dans la FAT
     fat.mark_run(bitmap.dwStartCluster, (bitmap.u64DataLength+boot.cluster-1)//boot.cluster)
     fat.mark_run(upcase.dwStartCluster, (upcase.u64DataLength+boot.cluster-1)//boot.cluster)
     fat[boot.dwRootCluster] = fat.last
 
-    # Initialize the Bitmap and mark the allocated clusters so far
-    bmp = Bitmap(boot, fat, bitmap.dwStartCluster)
+    # Marquer les clusters alloués dans le Bitmap
     bmp.set(bitmap.dwStartCluster, (bitmap.u64DataLength+boot.cluster-1)//boot.cluster)
     bmp.set(upcase.dwStartCluster, (upcase.u64DataLength+boot.cluster-1)//boot.cluster)
     bmp.set(boot.dwRootCluster)
+    # --- FIN DE LA CORRECTION MAJEURE ---
+    
+    # Indiquer que le volume est 'clean'
+    boot.wFlags = 0x0002
+    
+    # Écrire la zone VBR (12 premiers secteurs) et sa sauvegarde
+    stream.seek(0)
+    stream.write(boot.pack()) # Écrit le secteur de boot finalisé
 
-    boot.bitmap = bmp
+    # Les secteurs 1-9 peuvent être laissés vides
+    stream.seek(1 * sector)
+    stream.write(bytearray(9 * sector))
+
+    # Le secteur des paramètres OEM doit être vide si non utilisé
+    stream.write(bytearray(sector))
+    # Secteur réservé
+    stream.write(bytearray(sector))
+
+    # Lire les 11 premiers secteurs pour calculer le checksum
+    stream.seek(0)
+    vbr = stream.read(sector*11)
+    checksum = struct.pack('<I', boot.GetChecksum(vbr))
+    checksum_sector = checksum * (sector//4)
+
+    # Écrire le secteur de checksum (secteur 11)
+    stream.write(checksum_sector)
+    
+    # Écrire la sauvegarde des 12 secteurs
+    stream.write(vbr)
+    stream.write(checksum_sector)
+
+    # Effacer le cluster du répertoire racine
+    stream.seek(boot.root())
+    stream.write(bytearray(boot.cluster))
+
+    # Initialiser l'objet Dirtable du répertoire racine
     root = Dirtable(boot, fat, boot.dwRootCluster)
     if DEBUG&1: log("Inited Root Dirtable\n%s", root)
 
-    # Write Bitmap and UpCase slots (mandatory)
+    # Écrire les entrées de répertoire pour le Bitmap et la table Up-Case
     root.stream.write(bitmap.pack())
     root.stream.write(upcase.pack())
-    #~ # Write an empty Volume Label (optional)
-    #~ b = bytearray(32); b[0] = 0x3
-    #~ label = exFATDirentry(b, 0)
-    #~ root.stream.write(label.pack())
     
-    root.flush() # commit all changes to disk immediately, or volume won't be usable!
+    root.flush()
 
     sizes = {0:'B', 10:'KiB',20:'MiB',30:'GiB',40:'TiB',50:'EiB'}
     k = 0
@@ -704,11 +685,5 @@ def exfat_mkfs(stream, size, sector=512, params={}):
     free_clusters = boot.dwDataRegionLength - (bitmap.u64DataLength+boot.cluster-1)//boot.cluster - (upcase.u64DataLength+boot.cluster-1)//boot.cluster - 1
     if verbose: print("Successfully applied exFAT to a %.02f %s volume.\n%d clusters of %.1f KB.\n%.02f %s free in %d clusters." % (fsinfo['required_size']/(1<<k), sizes[k], fsinfo['clusters'], fsinfo['cluster_size']/1024, free_clusters*boot.cluster/(1<<k), sizes[k], free_clusters))
     if verbose: print("\nFAT Region @0x%X, Data Region @0x%X, Root (cluster #%d) @0x%X" % (boot.fatoffs, boot.cl2offset(2), boot.dwRootCluster, boot.cl2offset(boot.dwRootCluster)))
-    for cl in range(boot.dwRootCluster+1, boot.dwDataRegionLength+2):
-        bmp.clear(cl)
-
-    # S’assurer que la FAT marque bien les clusters alloués comme EOF
-    fat[bitmap.dwStartCluster] = 0xFFFFFFFF
-    fat[upcase.dwStartCluster] = 0xFFFFFFFF
-    fat[boot.dwRootCluster] = 0xFFFFFFFF
+    
     return 0

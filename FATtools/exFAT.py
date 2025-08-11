@@ -2,7 +2,7 @@
 # Utilities to manage an exFAT  file system
 #
 
-import sys, copy, os, struct, time, io, atexit, functools
+import sys, copy, os, struct, time, io, atexit, functools, math
 from datetime import datetime
 from collections import OrderedDict
 DEBUG=int(os.getenv('FATTOOLS_DEBUG', '0'))
@@ -1435,20 +1435,94 @@ def fat_copy_clusters(boot, fat, start):
         dst.write(s)
     return target
 
-def write_exfat_boot_sector(fp, sector_size, sectors_per_cluster, total_sectors, fat_offset, fat_length, cluster_heap_offset, cluster_count, volume_serial):
+def write_exfat_boot_sector(fp, sector_size, sectors_per_cluster, total_sectors, fat_offset, fat_length, cluster_heap_offset, cluster_count, volume_serial, root_dir_cluster):
+    """
+    Écrit le secteur d'amorçage exFAT sur le descripteur de fichier fourni.
+
+    Args:
+        fp: L'objet descripteur de fichier ouvert en mode binaire ('rb+').
+        sector_size: La taille d'un secteur en octets.
+        sectors_per_cluster: Le nombre de secteurs par cluster.
+        total_sectors: Le nombre total de secteurs sur le volume.
+        fat_offset: Le décalage de la FAT en secteurs depuis le début du volume.
+        fat_length: La longueur de la FAT en secteurs.
+        cluster_heap_offset: Le décalage du tas de clusters (zone de données) en secteurs.
+        cluster_count: Le nombre total de clusters.
+        volume_serial: Le numéro de série du volume (entier 32 bits).
+        root_dir_cluster: Le premier cluster du répertoire racine.
+    """
     boot = bytearray(sector_size)
-    boot[0:3] = b'\xeb\x76\x90'  # JMP instruction
-    boot[3:11] = b'EXFAT   '     # OEM Name
-    # BPB fields (exFAT spec)
-    boot[11:13] = sector_size.to_bytes(2, 'little')  # Bytes per sector shift
-    boot[13] = sectors_per_cluster                   # Sectors per cluster shift
-    boot[64:72] = total_sectors.to_bytes(8, 'little')
-    boot[72:76] = fat_offset.to_bytes(4, 'little')
-    boot[76:80] = fat_length.to_bytes(4, 'little')
-    boot[80:84] = cluster_heap_offset.to_bytes(4, 'little')
-    boot[84:88] = cluster_count.to_bytes(4, 'little')
+
+    # 0-2: Instructions de saut (JMP)
+    boot[0:3] = b'\xeb\x76\x90'
+
+    # 3-10: Nom du système de fichiers
+    boot[3:11] = b'EXFAT   '
+
+    # 11-63: Doit être à zéro. Ce champ est utilisé pour éviter que les
+    # implémentations FAT12/16/32 ne montent par erreur un volume exFAT. [3]
+    boot[11:64] = b'\x00' * 53
+
+    # 64-71: Décalage de la partition (en secteurs)
+    # Généralement 0 pour les supports amovibles.
+    boot[64:72] = (0).to_bytes(8, 'little')
+
+    # 72-79: Longueur du volume (nombre total de secteurs)
+    boot[72:80] = total_sectors.to_bytes(8, 'little')
+
+    # 80-83: Décalage de la FAT (en secteurs)
+    boot[80:84] = fat_offset.to_bytes(4, 'little')
+
+    # 84-87: Longueur de la FAT (en secteurs)
+    boot[84:88] = fat_length.to_bytes(4, 'little')
+
+    # 88-91: Décalage du tas de clusters (en secteurs)
+    boot[88:92] = cluster_heap_offset.to_bytes(4, 'little')
+
+    # 92-95: Nombre de clusters
+    boot[92:96] = cluster_count.to_bytes(4, 'little')
+
+    # 96-99: Premier cluster du répertoire racine
+    boot[96:100] = root_dir_cluster.to_bytes(4, 'little')
+    
+    # 100-103: Numéro de série du volume
     boot[100:104] = volume_serial.to_bytes(4, 'little')
-    # ... compléter avec les autres champs obligatoires selon la spec ...
+
+    # 104-105: Révision du système de fichiers (par exemple, 1.00)
+    # Majeure en octet de poids fort, mineure en octet de poids faible.
+    boot[104:106] = (0x0100).to_bytes(2, 'little')
+
+    # 106-107: Drapeaux du volume (VolumeFlags)
+    # Bit 0: Active FAT (0 pour la première, 1 pour la seconde)
+    # Bit 1: Volume Dirty (0 pour propre, 1 pour sale)
+    # Bit 2: Media Failure (0 pour pas d'échec, 1 pour échec)
+    boot[106:108] = (0).to_bytes(2, 'little')
+
+    # 108: Décalage d'octets par secteur (log2 de la taille du secteur)
+    boot[108] = int(math.log2(sector_size))
+
+    # 109: Décalage de secteurs par cluster (log2 des secteurs par cluster)
+    boot[109] = int(math.log2(sectors_per_cluster))
+    
+    # 110: Nombre de FATs (typiquement 1, ou 2 pour TexFAT)
+    boot[110] = 1
+    
+    # 111: Sélection du lecteur (INT 13h, typiquement 0x80 pour un disque dur)
+    boot[111] = 0x80
+    
+    # 112: Pourcentage utilisé (0-100, ou 0xFF si non disponible)
+    boot[112] = 0xFF
+    
+    # 113-119: Réservé (doit être à zéro)
+    boot[113:120] = b'\x00' * 7
+    
+    # 120-509: Code d'amorçage
+    # Les implémentations qui ne fournissent pas de code d'amorçage
+    # doivent initialiser ces octets à 0xF4. [4]
+    boot[120:510] = b'\xF4' * 390
+    
+    # 510-511: Signature d'amorçage
     boot[510:512] = b'\x55\xAA'
+
     fp.seek(0)
     fp.write(boot)
