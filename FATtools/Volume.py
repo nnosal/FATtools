@@ -96,10 +96,12 @@ def vopen(path, mode='rb', what='auto'):
         blk = d.read(gpt.dwNumberOfPartitionEntries * gpt.dwNumberOfPartitionEntries)
         gpt.parse(blk)
         # search for the 1st Windows BDP part
-        partition=-1
-        for part in gpt.partitions:
-            partition+=1
-            if part.sPartitionTypeGUID == b'\xa2\xa0\xd0\xeb\xe5\xb93D\x87\xc0h\xb6\xb7&\x99\xc7': break
+        if not what.startswith('partition'):
+            partition=-1
+            for part in gpt.partitions:
+                partition+=1
+                if part.sPartitionTypeGUID == b'\xa2\xa0\xd0\xeb\xe5\xb93D\x87\xc0h\xb6\xb7&\x99\xc7': break
+            if partition < 0: partition = 0
         blocks = gpt.partitions[partition].u64EndingLBA - gpt.partitions[partition].u64StartingLBA + 1
         if DEBUG&2: log("Opening Partition #%d: %s", partition, gpt.partitions[partition])
         part = disk.partition(d, gpt.partitions[partition].u64StartingLBA*PHYS_SECTOR, blocks*PHYS_SECTOR)
